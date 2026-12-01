@@ -1,8 +1,8 @@
 use crate::{
     ActiveTooltip, AnyView, App, Bounds, DispatchPhase, Element, ElementId, GlobalElementId,
     HighlightStyle, Hitbox, HitboxBehavior, InspectorElementId, IntoElement, LayoutId,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString, Size, TextOverflow,
-    TextRun, TextStyle, TooltipId, TruncateFrom, WhiteSpace, Window, WrappedLine,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString, Size, TextAlign,
+    TextOverflow, TextRun, TextStyle, TooltipId, TruncateFrom, WhiteSpace, Window, WrappedLine,
     WrappedLineLayout, register_tooltip_mouse_handlers, set_tooltip_on_window,
 };
 use anyhow::Context as _;
@@ -617,6 +617,7 @@ struct TextLayoutInner {
     len: usize,
     lines: SmallVec<[WrappedLine; 1]>,
     line_height: Pixels,
+    text_align: TextAlign,
     wrap_width: Option<Pixels>,
     truncate_width: Option<Pixels>,
     size: Option<Size<Pixels>>,
@@ -684,12 +685,13 @@ impl TextLayout {
                 // 4. the cached layout was not truncated (a truncated layout answers an
                 //    unconstrained probe with the truncated size, which poisons intrinsic
                 //    sizing with whatever width some earlier measure pass happened to use)
-                if let Some(text_layout) = element_state.0.borrow().as_ref()
+                if let Some(text_layout) = element_state.0.borrow_mut().as_mut()
                     && let Some(size) = text_layout.size
                     && (wrap_width.is_none() || wrap_width == text_layout.wrap_width)
                     && truncate_width.is_none()
                     && text_layout.truncate_width.is_none()
                 {
+                    text_layout.text_align = text_style.text_align;
                     return size;
                 }
 
@@ -750,6 +752,7 @@ impl TextLayout {
                         lines: Default::default(),
                         len: 0,
                         line_height,
+                        text_align: text_style.text_align,
                         wrap_width,
                         truncate_width,
                         size: Some(Size::default()),
@@ -769,6 +772,7 @@ impl TextLayout {
                     lines,
                     len,
                     line_height,
+                    text_align: text_style.text_align,
                     wrap_width,
                     truncate_width,
                     size: Some(size),
@@ -827,7 +831,7 @@ impl TextLayout {
     }
 
     /// Get the byte index into the input of the pixel position.
-    pub fn index_for_position(&self, mut position: Point<Pixels>) -> Result<usize, usize> {
+    pub fn index_for_position(&self, position: Point<Pixels>) -> Result<usize, usize> {
         let element_state = self.0.borrow();
         let element_state = element_state
             .as_ref()
@@ -850,7 +854,12 @@ impl TextLayout {
                 line_start_ix += line.len() + 1;
             } else {
                 let position_within_line = position - line_origin;
-                match line.index_for_position(position_within_line, line_height) {
+                match line.index_for_position_aligned(
+                    position_within_line,
+                    line_height,
+                    element_state.text_align,
+                    bounds.size.width,
+                ) {
                     Ok(index_within_line) => return Ok(line_start_ix + index_within_line),
                     Err(index_within_line) => return Err(line_start_ix + index_within_line),
                 }
@@ -862,6 +871,20 @@ impl TextLayout {
 
     /// Get the pixel position for the given byte index.
     pub fn position_for_index(&self, index: usize) -> Option<Point<Pixels>> {
+        self.position_for_index_internal(index, false)
+    }
+
+    /// Get the pixel position for the given byte index, preferring the start of the
+    /// next wrapped subline when the index sits exactly on a soft wrap boundary.
+    pub fn position_for_index_downstream(&self, index: usize) -> Option<Point<Pixels>> {
+        self.position_for_index_internal(index, true)
+    }
+
+    fn position_for_index_internal(
+        &self,
+        index: usize,
+        prefer_downstream: bool,
+    ) -> Option<Point<Pixels>> {
         let element_state = self.0.borrow();
         let element_state = element_state
             .as_ref()
@@ -884,7 +907,16 @@ impl TextLayout {
                 continue;
             } else {
                 let ix_within_line = index - line_start_ix;
-                return Some(line_origin + line.position_for_index(ix_within_line, line_height)?);
+                return Some(
+                    line_origin
+                        + line.position_for_index_aligned(
+                            ix_within_line,
+                            line_height,
+                            element_state.text_align,
+                            bounds.size.width,
+                            prefer_downstream,
+                        )?,
+                );
             }
         }
 

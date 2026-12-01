@@ -1,4 +1,6 @@
-use crate::{FontId, GlyphId, Pixels, PlatformTextSystem, Point, SharedString, Size, point, px};
+use crate::{
+    FontId, GlyphId, Pixels, PlatformTextSystem, Point, SharedString, Size, TextAlign, point, px,
+};
 use collections::FxHashMap;
 use parking_lot::{Mutex, RwLock, RwLockUpgradableReadGuard};
 use smallvec::SmallVec;
@@ -285,7 +287,18 @@ impl WrappedLineLayout {
         position: Point<Pixels>,
         line_height: Pixels,
     ) -> Result<usize, usize> {
-        self._index_for_position(position, line_height, false)
+        self._index_for_position(position, line_height, false, TextAlign::Left, Pixels::ZERO)
+    }
+
+    /// Returns the index_for_position_aligned.
+    pub fn index_for_position_aligned(
+        &self,
+        position: Point<Pixels>,
+        line_height: Pixels,
+        align: TextAlign,
+        align_width: Pixels,
+    ) -> Result<usize, usize> {
+        self._index_for_position(position, line_height, false, align, align_width)
     }
 
     /// The closest index to a given position in this layout for the given line height.
@@ -298,15 +311,31 @@ impl WrappedLineLayout {
         position: Point<Pixels>,
         line_height: Pixels,
     ) -> Result<usize, usize> {
-        self._index_for_position(position, line_height, true)
+        self._index_for_position(position, line_height, true, TextAlign::Left, Pixels::ZERO)
+    }
+
+    /// Returns the closest_index_for_position_aligned.
+    pub fn closest_index_for_position_aligned(
+        &self,
+        position: Point<Pixels>,
+        line_height: Pixels,
+        align: TextAlign,
+        align_width: Pixels,
+    ) -> Result<usize, usize> {
+        self._index_for_position(position, line_height, true, align, align_width)
     }
 
     fn _index_for_position(
         &self,
-        mut position: Point<Pixels>,
+        position: Point<Pixels>,
         line_height: Pixels,
         closest: bool,
+        align: TextAlign,
+        align_width: Pixels,
     ) -> Result<usize, usize> {
+        if position.y < Pixels::ZERO {
+            return Err(0);
+        }
         let wrapped_line_ix = (position.y / line_height) as usize;
 
         let wrapped_line_start_index;
@@ -338,30 +367,48 @@ impl WrappedLineLayout {
             wrapped_line_end_x = self.unwrapped_layout.width;
         };
 
+        let subline_width = wrapped_line_end_x - wrapped_line_start_x;
+        let align_offset = match align {
+            TextAlign::Left => Pixels::ZERO,
+            TextAlign::Center => (align_width - subline_width) / 2.0,
+            TextAlign::Right => align_width - subline_width,
+        };
+
         let mut position_in_unwrapped_line = position;
-        position_in_unwrapped_line.x += wrapped_line_start_x;
+        position_in_unwrapped_line.x =
+            position_in_unwrapped_line.x - align_offset + wrapped_line_start_x;
         if position_in_unwrapped_line.x < wrapped_line_start_x {
             Err(wrapped_line_start_index)
         } else if position_in_unwrapped_line.x >= wrapped_line_end_x {
             Err(wrapped_line_end_index)
+        } else if closest {
+            Ok(self
+                .unwrapped_layout
+                .closest_index_for_x(position_in_unwrapped_line.x))
         } else {
-            if closest {
-                Ok(self
-                    .unwrapped_layout
-                    .closest_index_for_x(position_in_unwrapped_line.x))
-            } else {
-                Ok(self
-                    .unwrapped_layout
-                    .index_for_x(position_in_unwrapped_line.x)
-                    .unwrap())
-            }
+            Ok(self
+                .unwrapped_layout
+                .index_for_x(position_in_unwrapped_line.x)
+                .unwrap())
         }
     }
 
     /// Returns the pixel position for the given byte index.
     pub fn position_for_index(&self, index: usize, line_height: Pixels) -> Option<Point<Pixels>> {
+        self.position_for_index_aligned(index, line_height, TextAlign::Left, Pixels::ZERO, false)
+    }
+
+    /// Returns position_for_index_aligned.
+    pub fn position_for_index_aligned(
+        &self,
+        index: usize,
+        line_height: Pixels,
+        align: TextAlign,
+        align_width: Pixels,
+        prefer_downstream: bool,
+    ) -> Option<Point<Pixels>> {
         let mut line_start_ix = 0;
-        let mut line_end_indices = self
+        let line_end_indices = self
             .wrap_boundaries
             .iter()
             .map(|wrap_boundary| {
@@ -373,14 +420,29 @@ impl WrappedLineLayout {
             .enumerate();
         for (ix, line_end_ix) in line_end_indices {
             let line_y = ix as f32 * line_height;
+            let at_wrap_end = index == line_end_ix && ix < self.wrap_boundaries.len();
             if index < line_start_ix {
                 break;
-            } else if index > line_end_ix {
+            } else if index > line_end_ix || (prefer_downstream && at_wrap_end) {
                 line_start_ix = line_end_ix;
                 continue;
             } else {
                 let line_start_x = self.unwrapped_layout.x_for_index(line_start_ix);
-                let x = self.unwrapped_layout.x_for_index(index) - line_start_x;
+                let line_end_x = if ix < self.wrap_boundaries.len() {
+                    let wb = self.wrap_boundaries[ix];
+                    self.unwrapped_layout.runs[wb.run_ix].glyphs[wb.glyph_ix]
+                        .position
+                        .x
+                } else {
+                    self.unwrapped_layout.width
+                };
+                let subline_width = line_end_x - line_start_x;
+                let align_offset = match align {
+                    TextAlign::Left => Pixels::ZERO,
+                    TextAlign::Center => (align_width - subline_width) / 2.0,
+                    TextAlign::Right => align_width - subline_width,
+                };
+                let x = align_offset + self.unwrapped_layout.x_for_index(index) - line_start_x;
                 return Some(point(x, line_y));
             }
         }

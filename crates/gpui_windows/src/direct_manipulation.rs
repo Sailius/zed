@@ -42,8 +42,6 @@ impl DirectManipulationHandler {
                 | DIRECTMANIPULATION_CONFIGURATION_TRANSLATION_X
                 | DIRECTMANIPULATION_CONFIGURATION_TRANSLATION_Y
                 | DIRECTMANIPULATION_CONFIGURATION_TRANSLATION_INERTIA
-                | DIRECTMANIPULATION_CONFIGURATION_RAILS_X
-                | DIRECTMANIPULATION_CONFIGURATION_RAILS_Y
                 | DIRECTMANIPULATION_CONFIGURATION_SCALING;
             viewport.ActivateConfiguration(configuration)?;
 
@@ -114,6 +112,14 @@ impl DirectManipulationHandler {
     pub fn drain_events(&self) -> Vec<PlatformInput> {
         std::mem::take(&mut *self.pending_events.borrow_mut())
     }
+
+    pub fn stop_inertia(&self) {
+        unsafe {
+            if let Ok(DIRECTMANIPULATION_INERTIA) = self.viewport.GetStatus() {
+                self.viewport.Stop().log_err();
+            }
+        }
+    }
 }
 
 impl Drop for DirectManipulationHandler {
@@ -142,6 +148,9 @@ struct DirectManipulationEventHandler {
     last_x_offset: Cell<f32>,
     last_y_offset: Cell<f32>,
     scroll_phase: Cell<TouchPhase>,
+    scroll_axis: Cell<ScrollAxis>,
+    pending_dx: Cell<f32>,
+    pending_dy: Cell<f32>,
     pending_events: Rc<RefCell<Vec<PlatformInput>>>,
 }
 
@@ -159,6 +168,9 @@ impl DirectManipulationEventHandler {
             last_x_offset: Cell::new(0.0),
             last_y_offset: Cell::new(0.0),
             scroll_phase: Cell::new(TouchPhase::Started),
+            scroll_axis: Cell::new(ScrollAxis::Undecided),
+            pending_dx: Cell::new(0.0),
+            pending_dy: Cell::new(0.0),
             pending_events,
         }
     }
@@ -190,6 +202,7 @@ impl DirectManipulationEventHandler {
             GestureKind::None => {}
         }
         self.gesture_kind.set(GestureKind::None);
+        self.reset_scroll_axis();
     }
 
     fn mouse_position(&self) -> Point<Pixels> {
@@ -318,18 +331,19 @@ impl IDirectManipulationViewportEventHandler_Impl for DirectManipulationEventHan
 
         match self.gesture_kind.get() {
             GestureKind::Scroll => {
-                let dx = x_offset - last_x;
-                let dy = y_offset - last_y;
-                let touch_phase = self.scroll_phase.get();
-                self.scroll_phase.set(TouchPhase::Moved);
-                self.pending_events
-                    .borrow_mut()
-                    .push(PlatformInput::ScrollWheel(ScrollWheelEvent {
-                        position,
-                        delta: ScrollDelta::Pixels(point(px(dx), px(dy))),
-                        modifiers,
-                        touch_phase,
-                    }));
+                let (dx, dy) = self.filter_scroll_delta(x_offset - last_x, y_offset - last_y);
+                if dx != 0.0 || dy != 0.0 {
+                    let touch_phase = self.scroll_phase.get();
+                    self.scroll_phase.set(TouchPhase::Moved);
+                    self.pending_events
+                        .borrow_mut()
+                        .push(PlatformInput::ScrollWheel(ScrollWheelEvent {
+                            position,
+                            delta: ScrollDelta::Pixels(point(px(dx), px(dy))),
+                            modifiers,
+                            touch_phase,
+                        }));
+                }
             }
             GestureKind::Pinch => {
                 let scale_delta = scale / last_scale;
@@ -356,4 +370,45 @@ impl IDirectManipulationViewportEventHandler_Impl for DirectManipulationEventHan
 fn float_equals(f1: f32, f2: f32) -> bool {
     const EPSILON_SCALE: f32 = 0.00001;
     (f1 - f2).abs() < EPSILON_SCALE * f1.abs().max(f2.abs()).max(EPSILON_SCALE)
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScrollAxis {
+    Undecided,
+    Vertical,
+    Horizontal,
+}
+
+impl DirectManipulationEventHandler {
+    fn reset_scroll_axis(&self) {
+        self.scroll_axis.set(ScrollAxis::Undecided);
+        self.pending_dx.set(0.0);
+        self.pending_dy.set(0.0);
+    }
+
+    fn filter_scroll_delta(&self, raw_dx: f32, raw_dy: f32) -> (f32, f32) {
+        const AXIS_LOCK_THRESHOLD: f32 = 4.0;
+
+        match self.scroll_axis.get() {
+            ScrollAxis::Undecided => {
+                let acc_x = self.pending_dx.get() + raw_dx;
+                let acc_y = self.pending_dy.get() + raw_dy;
+                if acc_x.abs() < AXIS_LOCK_THRESHOLD && acc_y.abs() < AXIS_LOCK_THRESHOLD {
+                    self.pending_dx.set(acc_x);
+                    self.pending_dy.set(acc_y);
+                    return (0.0, 0.0);
+                }
+                self.pending_dx.set(0.0);
+                self.pending_dy.set(0.0);
+                if acc_y.abs() >= acc_x.abs() {
+                    self.scroll_axis.set(ScrollAxis::Vertical);
+                    (0.0, acc_y)
+                } else {
+                    self.scroll_axis.set(ScrollAxis::Horizontal);
+                    (acc_x, 0.0)
+                }
+            }
+            ScrollAxis::Vertical => (0.0, raw_dy),
+            ScrollAxis::Horizontal => (raw_dx, 0.0),
+        }
+    }
 }

@@ -546,6 +546,7 @@ impl WindowsWindowInner {
         let Some(mut func) = self.state.callbacks.input.take() else {
             return Some(1);
         };
+        self.state.direct_manipulation.stop_inertia();
         let scale_factor = self.state.scale_factor.get();
         let wheel_scroll_amount = match modifiers.shift {
             true => self
@@ -597,6 +598,7 @@ impl WindowsWindowInner {
         let Some(mut func) = self.state.callbacks.input.take() else {
             return Some(1);
         };
+        self.state.direct_manipulation.stop_inertia();
         let scale_factor = self.state.scale_factor.get();
         let wheel_scroll_chars = self
             .system_settings()
